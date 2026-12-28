@@ -1,5 +1,7 @@
 # One Lead
 
+[![Tests](https://github.com/anujsngh/one-lead/actions/workflows/tests.yml/badge.svg)](https://github.com/anujsngh/one-lead/actions/workflows/tests.yml)
+
 **Let Claude Code and Codex take turns leading the same project, without losing context or editing over each other.**
 
 When one agent reaches its usage limit, the other continues from where it stopped. When the limit resets, the first one can't quietly resume and overwrite the new work.
