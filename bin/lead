@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Record which agent leads a project, check plan usage, and block the other one.
+
+  lead status                 who leads now, and the last switches
+  lead usage                  how much of each plan limit is used
+  lead take  AGENT            take over, if handed over or the lead is out of usage
+  lead claim AGENT            take over because the user said so
+  lead give  AGENT "reason"   hand the lead over to AGENT
+  lead guard AGENT            hook: block AGENT's edits and commands unless it leads
+  lead version                the installed version
+
+AGENT is claude or codex. The block applies only to projects that opted in: those
+with a switch record, or with the one-lead section in AGENTS.md.
+"""
+import datetime, fcntl, json, os, queue, re, subprocess, sys, threading
+
+VERSION = "0.1.0"
+MARKER = "<!-- one-lead:begin"
+OTHER = {"claude": "codex", "codex": "claude"}
+READ_ONLY = {"cat", "head", "tail", "ls", "pwd", "wc", "grep", "rg", "lead"}
+READ_ONLY_GIT = {"status", "log", "diff", "show"}
+
+
+def git(*args, cwd=None):
+    r = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def project(cwd=None):
+    """The main folder, even when called from a helper worktree."""
+    top = git("rev-parse", "--show-toplevel", cwd=cwd)
+    if not top:
+        return None
+    base = cwd or os.getcwd()
+    own, common = (os.path.realpath(os.path.join(base, git("rev-parse", flag, cwd=cwd)))
+                   for flag in ("--git-dir", "--git-common-dir"))
+    return top if own == common else os.path.dirname(common)
+
+
+def opted_in(root):
+    if read_log(root):
+        return True
+    try:
+        with open(os.path.join(root, "AGENTS.md"), encoding="utf-8", errors="replace") as f:
+            return MARKER in f.read()
+    except FileNotFoundError:
+        return False
+
+
+# ---------- the record ----------
+
+def read_log(root):
+    try:
+        with open(os.path.join(root, ".handoff", "lead.log")) as f:
+            return [l.rstrip("\n").split(" | ", 3) for l in f if l.count(" | ") >= 3]
+    except FileNotFoundError:
+        return []
+
+
+def state(root):
+    """Return (lead, offered_to). Only one of them is set."""
+    log = read_log(root)
+    if not log:
+        return None, None
+    _, agent, event, _ = log[-1]
+    return (agent, None) if event == "took over" else (None, OTHER[agent])
+
+
+def write_log(root, agent, event, note):
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(os.path.join(root, ".handoff", "lead.log"), "a") as f:
+        f.write(f"{now} | {agent} | {event} | {' '.join(note.split())}\n")
+
+
+# ---------- plan usage ----------
+
+def claude_usage():
+    r = subprocess.run(["claude", "-p", "/usage"], text=True, capture_output=True,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    windows, label = [], ""
+    for line in r.stdout.splitlines():
+        if line.strip().lower().startswith("current "):
+            label = line.strip()
+        used = re.search(r"(\d+(?:\.\d+)?)%\s*used", line)
+        # Limits for a single model are skipped: another model still works.
+        if used and re.match(r"current (session|week \(all)", label, re.I):
+            name = re.match(r"current (session|week)", label, re.I).group(0)
+            windows.append([name, float(used.group(1)), ""])
+        reset = re.search(r"resets?\s+(.+?)\)?\s*$", line, re.I)
+        if reset and windows and not windows[-1][2]:
+            windows[-1][2] = reset.group(1)
+    if not windows:
+        raise RuntimeError("no plan limits in the output of claude -p /usage")
+    return windows
+
+
+def codex_usage():
+    p = subprocess.Popen(["codex", "app-server"], text=True, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(l) for l in p.stdout], daemon=True).start()
+
+    def ask(msg):
+        p.stdin.write(json.dumps(msg) + "\n")
+        p.stdin.flush()
+        while "id" in msg:
+            answer = json.loads(lines.get(timeout=20))
+            if answer.get("id") == msg["id"]:
+                if "error" in answer:
+                    raise RuntimeError(answer["error"].get("message", "error"))
+                return answer["result"]
+
+    try:
+        ask({"method": "initialize", "id": 1, "params": {
+            "clientInfo": {"name": "lead", "title": "lead", "version": "1.0"}}})
+        ask({"method": "initialized"})
+        limits = ask({"method": "account/rateLimits/read", "id": 2})["rateLimits"]
+    except queue.Empty:
+        raise RuntimeError("no answer from codex app-server")
+    finally:
+        p.kill()
+    windows = []
+    for key in ("primary", "secondary"):
+        w = limits.get(key)
+        if w:
+            hours = (w.get("windowDurationMins") or 0) / 60
+            name = f"{hours / 24:g}-day window" if hours >= 48 else f"{hours:g}-hour window"
+            at = w.get("resetsAt")
+            when = datetime.datetime.fromtimestamp(at).strftime("%d %b %H:%M") if at else ""
+            windows.append([name, float(w["usedPercent"]), when])
+    if limits.get("rateLimitReachedType"):
+        windows.append(["limit reached", 100.0, ""])
+    if not windows:
+        raise RuntimeError("no plan limits returned")
+    return windows
+
+
+def usage(agent):
+    """Return (windows, error)."""
+    try:
+        return (claude_usage if agent == "claude" else codex_usage)(), None
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        return [], str(e)
+
+
+def out_of_usage(agent):
+    """True, False, or None when it can't be checked. Also returns a note."""
+    windows, error = usage(agent)
+    if error:
+        return None, error
+    for name, used, resets in windows:
+        if used >= 100:
+            return True, f"{agent} is out of usage ({name}" + (f", resets {resets})" if resets else ")")
+    return False, f"{agent} still has usage left"
+
+
+# ---------- commands ----------
+
+def cmd_status(root):
+    lead, offered = state(root)
+    if lead:
+        print(f"Lead: {lead}")
+    elif offered:
+        print(f"Lead: nobody. Handed over to {offered}, which hasn't taken over yet.")
+    else:
+        print("Lead: nobody yet.")
+    for row in read_log(root)[-5:]:
+        print("  " + " | ".join(row))
+
+
+def cmd_usage():
+    for agent in ("claude", "codex"):
+        windows, error = usage(agent)
+        if error:
+            print(f"{agent}: unknown ({error})")
+        for name, used, resets in windows:
+            print(f"{agent}: {name} {used:g}% used" + (f", resets {resets}" if resets else ""))
+
+
+def cmd_take(root, agent, by_user):
+    other = OTHER[agent]
+    lead, offered = state(root)
+    if lead == agent:
+        print(f"{agent} is already the lead.")
+        return
+    if by_user:
+        note = "approved by the user"
+    elif lead is None:
+        note = ("first lead" if not offered else f"handed over by {other}" if offered == agent
+                else f"{other} never picked it up")
+    else:
+        out, why = out_of_usage(other)
+        if not out:
+            sys.exit(f"Not taken: {other} is the lead and hasn't handed over. "
+                     + (f"{why[0].upper()}{why[1:]}." if out is False else f"Its usage is unknown: {why}.")
+                     + f"\nStop here and ask the user. If they agree, run: lead claim {agent}")
+        note = why
+    write_log(root, agent, "took over", note)
+    print(f"{agent} is now the lead ({note}).\n"
+          "Before you edit: read HANDOFF.md, then run git status, git log -10 and git diff HEAD.\n"
+          "Files may have changed since you last worked here, so don't rely on your older chat.")
+
+
+def cmd_give(root, to, reason):
+    me = OTHER[to]
+    if state(root)[0] != me:
+        sys.exit(f"Not handed over: {me} isn't the lead.")
+    if not reason.strip():
+        sys.exit("Not handed over: give a reason.")
+    handoff = os.path.join(root, "HANDOFF.md")
+    if not os.path.exists(handoff):
+        sys.exit("Not handed over: HANDOFF.md is missing.")
+    saved = os.path.getmtime(handoff)
+    started = datetime.datetime.strptime(read_log(root)[-1][0], "%Y-%m-%d %H:%M:%S").timestamp()
+    changed = (git("status", "--porcelain", "-uall", "--no-renames", "-z", cwd=root) or "").split("\0")
+    paths = [os.path.join(root, c[3:]) for c in changed if c and c[3:] != "HANDOFF.md"]
+    if saved < started or any(os.path.exists(p) and os.path.getmtime(p) > saved for p in paths):
+        sys.exit("Not handed over: HANDOFF.md is older than your latest work. Update it first.")
+    out, why = out_of_usage(to)
+    if out:
+        sys.exit(f"Not handed over: {why}. Save your state and wait, or ask the user.")
+    write_log(root, me, "handed over", f"to {to}: {reason}")
+    print(f"Handed over to {to}. Stop working now, and tell the user to open {to}."
+          + (f"\nNote: couldn't check {to}'s usage ({why})." if out is None else ""))
+
+
+def is_read_only(command):
+    if re.search(r"[<>`]|\$\(|--output|--pre\b|(?<!&)&(?!&)", command):
+        return False
+    for part in re.split(r"&&|\|\||[;|\n]", command):
+        words = part.split()
+        if not words:
+            continue
+        if words[0] == "git":
+            if len(words) < 2 or words[1] not in READ_ONLY_GIT:
+                return False
+        elif words[0] not in READ_ONLY:
+            return False
+    return True
+
+
+def cmd_guard(agent):
+    """Exit 0 allows the call. Exit 2 blocks it and shows the reason to the agent."""
+    call = json.load(sys.stdin)
+    root = project(call.get("cwd"))
+    if not root or not opted_in(root):
+        return
+    args = call.get("tool_input") or {}
+    if call.get("tool_name") == "Bash" and is_read_only(args.get("command", "")):
+        return
+    if "lead.log" in args.get("command", "") + args.get("file_path", ""):
+        sys.stderr.write("Blocked: only the lead command may change the switch record.\n")
+        sys.exit(2)
+    lead, offered = state(root)
+    if lead == agent:
+        return
+    if lead:
+        why = f"{lead} took over and is the lead"
+    elif offered:
+        why = f"the lead was handed over to {offered}"
+    else:
+        why = "nobody has taken the lead yet"
+    sys.stderr.write(
+        f"Blocked: {why}, so {agent} may only read. Don't work around this. "
+        f"To continue, run: lead take {agent}. If that is refused, stop and tell the user.\n")
+    sys.exit(2)
+
+
+def main(argv):
+    cmd, rest = (argv[0] if argv else ""), argv[1:]
+    if cmd == "version":
+        return print(VERSION)
+    if cmd == "usage" and not rest:
+        return cmd_usage()
+    if cmd in ("take", "claim", "guard") and (len(rest) != 1 or rest[0] not in OTHER) \
+            or cmd == "give" and (len(rest) != 2 or rest[0] not in OTHER) \
+            or cmd not in ("status", "take", "claim", "give", "guard"):
+        sys.exit(__doc__)
+    if cmd == "guard":
+        return cmd_guard(rest[0])
+    root = project()
+    if not root:
+        sys.exit("Not inside a Git project.")
+    if cmd == "status":
+        return cmd_status(root)
+    os.makedirs(os.path.join(root, ".handoff"), exist_ok=True)
+    with open(os.path.join(root, ".handoff", "lead.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cmd == "give":
+            cmd_give(root, rest[0], rest[1])
+        else:
+            cmd_take(root, rest[0], by_user=cmd == "claim")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

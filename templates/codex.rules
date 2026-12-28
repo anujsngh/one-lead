@@ -1,0 +1,31 @@
+prefix_rule(
+    pattern = ["lead", ["status", "usage"]],
+    decision = "allow",
+    justification = "Shows the lead and the plan limits",
+)
+prefix_rule(
+    pattern = ["lead", "take", "codex"],
+    decision = "allow",
+    justification = "The script refuses unless Codex may take over",
+)
+prefix_rule(
+    pattern = ["lead", "give", "claude"],
+    decision = "allow",
+    justification = "Explicit handover to Claude",
+)
+prefix_rule(
+    pattern = ["lead", "claim"],
+    decision = "prompt",
+    justification = "Taking over early needs the user's approval",
+)
+prefix_rule(
+    pattern = ["git", "push"],
+    decision = "prompt",
+    justification = "Pushing needs the user's approval",
+)
+# Second opinions. Leave this rule out if you skip that part.
+prefix_rule(
+    pattern = ["claude", "-p", "--settings", ".claude/helper.json", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "You are the helper. Read .handoff/brief.md and do what it asks."],
+    decision = "allow",
+    justification = "Read-only second opinion from Claude",
+)
