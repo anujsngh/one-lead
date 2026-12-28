@@ -50,11 +50,11 @@ There is no server, no extra model and no proxy. Both agents run in their offici
 
 ## What is tested
 
-- **Tested:** the script's rules for switching and blocking, with simulated usage figures.
+- **Tested:** the script's rules for switching and blocking, with simulated usage figures, on Linux and macOS with Python 3.8 and 3.14.
 - **Tested:** Claude Code 2.1.358 and Codex 0.180.0-alpha.5.1 were each blocked by the hook when they weren't the lead.
 - **Tested:** a full round trip from Claude to Codex and back, in both desktop apps on Linux.
 - **Tested:** real usage figures from signed-in accounts for both agents.
-- **Not yet confirmed:** taking over at a real usage limit, the optional pre-approvals and second opinions in live sessions, and macOS and WSL.
+- **Not yet confirmed:** taking over at a real usage limit, the optional pre-approvals and second opinions in live sessions, both apps on macOS, and anything on WSL.
 
 Setup ends with a short test of the block in both apps. Don't skip it.
 
