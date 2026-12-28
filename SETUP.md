@@ -19,7 +19,7 @@ This is one setup among others the project may have. Fit it to what is already t
 Check the machine:
 
 - The system is macOS, Linux or WSL. The script doesn't run on native Windows.
-- `git`, `python3` (3.8 or later), `claude` and `codex` are installed.
+- `git`, `python3` (3.8 or later), `claude` and `codex` are installed and on the `PATH`. The desktop apps don't always add these commands. Without them, usage shows as unknown.
 - `command -v lead` finds nothing, or finds this tool (`lead version` prints a version). If another program has that name, ask the user.
 - Whether `~/.claude/settings.json` and `~/.codex/hooks.json` exist, and which hooks they have.
 - Whether hooks or API keys are set in a way that changes billing: with `ANTHROPIC_API_KEY` set, `claude -p` bills the API and not the subscription. Check variable names only, never print values.
@@ -41,7 +41,7 @@ Suggest a selection based on what you found, and let the user decide.
 | Core | The `lead` command, both hooks, the `AGENTS.md` section, `HANDOFF.md` | Yes |
 | Second opinions | The lead can ask the other agent a read-only question | Optional |
 | Helper edits | The other agent can edit in a separate worktree. Needs second opinions | Optional |
-| Pre-approvals | Fewer approval prompts for the commands above | Optional |
+| Pre-approvals | Fewer approval prompts for the commands above | Optional, but recommended for Codex: its automatic review can reject `lead take codex` |
 
 Remove the text for skipped parts from the `AGENTS.md` section and from `docs/one-lead.md`.
 
@@ -58,8 +58,8 @@ The hooks affect only projects that opted in, so other projects keep working as 
 
 ## 4. Set up the project
 
-1. Add `.handoff/` to `.gitignore`.
-2. Run `lead take claude` or `lead take codex`, whichever you are. **Do this before the next steps**, or the hook may block you.
+1. Add `.handoff/` to `.gitignore`. It holds briefs for the helper. The record of who leads is in `.git/one-lead-record/`.
+2. Run `lead take claude` or `lead take codex`, whichever you are. **Do this before the next steps**, or the hook may block you. Codex's sandbox can't write to `.git`, so in Codex ask to run it outside the sandbox.
 3. Add `templates/AGENTS.section.md` to `AGENTS.md`. Create the file if needed. Keep the `one-lead:begin` and `one-lead:end` comments: the hook uses the first to see that the project opted in, and updates and removal rely on both.
 4. Make sure Claude reads `AGENTS.md`. If there is a `CLAUDE.md` that doesn't import it, add a line with `@AGENTS.md`. Rules that exist only in `CLAUDE.md` are invisible to Codex, so list them and ask the user which ones to share.
 5. Copy `templates/HANDOFF.md` to the project root and fill it in from what you know. If a `HANDOFF.md` already exists for another purpose, ask first. The name is fixed.
@@ -92,7 +92,7 @@ lead status
 lead usage
 ```
 
-If `lead usage` says unknown for an agent, automatic takeover from that agent won't work, and the user has to approve it with `lead claim`. Report the message.
+If `lead usage` says unknown for an agent, automatic takeover from that agent won't work, and the user has to approve it by running `lead claim` in their own terminal. Report the message.
 
 With the Codex rules installed, check one of them. It should say `prompt`:
 
@@ -106,9 +106,9 @@ These checks show that the script and files are right. They don't show that the 
 
 Summarise what you changed, what you adapted and what you skipped. Then give them these steps:
 
-1. **Approve the Codex hook** under **Settings > Hooks**, or with `/hooks`. Codex skips a new or changed hook until then.
+1. **Approve the Codex hook** under **Settings > Hooks**, or with `/hooks`. Codex skips a new or changed hook until then, so the block doesn't work in Codex before this.
 2. **Trust the project** in both agents if asked, and restart both.
-3. **Sign in to both command-line tools** on this machine: `claude auth status --text` and `codex login status`.
+3. **Sign in to both command-line tools** on this machine, even if the desktop apps are signed in: `claude auth status --text` and `codex login status`.
 4. **Turn off Claude's automatic continue** until the next step passes: `claude -p "/config autoContinueAtUsageLimit=false"`. Otherwise Claude may resume by itself after a limit resets.
 5. **Test the block.** While one agent leads, ask the other to create a small file. It must be blocked. Hand over, then test the other direction.
 
@@ -120,5 +120,19 @@ Compare `lead version` and the version in the `one-lead:begin` comment with the 
 
 ## Removing
 
-1. From the project, remove the `one-lead` section in `AGENTS.md`, `docs/one-lead.md`, `.claude/helper.json`, `.codex/rules/one-lead.rules`, the added entries in `.claude/settings.json`, and the `.handoff/` folder. Ask before deleting `HANDOFF.md`, because it holds project knowledge.
-2. From the machine, remove the two hooks **first**, then `~/.local/bin/lead`. In the other order, the hooks would block edits in every project.
+### From one project
+
+This is all that's needed to stop using One Lead in a project. Leave the script and the hooks alone, because other projects may depend on them.
+
+1. Remove the `one-lead` section in `AGENTS.md`, `docs/one-lead.md`, `.claude/helper.json`, `.codex/rules/one-lead.rules`, the added entries in `.claude/settings.json`, and the `.handoff/` folder. Ask before deleting `HANDOFF.md`, because it holds project knowledge.
+2. Give the user this command to run in their own terminal, from the project folder. The hook doesn't let agents change the record, and the project stays blocked for the other agent until it is gone:
+
+    ```bash
+    rm -r "$(git rev-parse --git-common-dir)/one-lead-record"
+    ```
+
+### From the whole machine
+
+Do this only if the user wants to stop using One Lead in **every** project, and tell them it switches off the block in all of them.
+
+Remove the two hooks **first**, then `~/.local/bin/lead`. In the other order, the hooks would block edits in every project.

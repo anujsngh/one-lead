@@ -11,7 +11,7 @@ When one agent reaches its usage limit, the other continues from where it stoppe
 Open Claude Code or Codex in your project and send this:
 
 ```text
-Clone https://github.com/OWNER/one-lead at its latest release tag into a
+Clone https://github.com/anujsngh/one-lead at its latest release tag into a
 temporary folder. Read its SETUP.md and set it up in this project. Adapt it to
 what is already here, and show me your plan before you change anything.
 ```
@@ -40,23 +40,27 @@ You need macOS, Linux or WSL, Git, Python 3.8 or later, and both command-line to
 | --- | --- |
 | `lead status` | Shows who leads and the last five switches |
 | `lead usage` | Shows how much of both plans is used |
-| `lead give codex "reason"` | Hands the lead to Codex |
+| `lead give codex "reason"` | Hands the lead to Codex. Refused if `HANDOFF.md` looks out of date |
 | `lead take codex` | Codex takes over, if that is allowed |
-| `lead claim codex` | Codex takes over because you said so |
+| `lead claim codex` | You run this in your own terminal to make Codex the lead |
 
 There is no server, no extra model and no proxy. Both agents run in their official apps on your own accounts.
 
 ## What is tested
 
 - **Tested:** the script's rules for switching and blocking, with simulated usage figures.
-- **Tested:** Codex 0.180.0 was blocked by the hook when it wasn't the lead.
-- **Not yet confirmed:** the block inside Claude Code 2.1.358, real usage figures from signed-in accounts, and a full round trip between both agents.
+- **Tested:** Claude Code 2.1.358 and Codex 0.180.0-alpha.5.1 were each blocked by the hook when they weren't the lead.
+- **Tested:** a full round trip from Claude to Codex and back, in both desktop apps on Linux.
+- **Tested:** real usage figures from signed-in accounts for both agents.
+- **Not yet confirmed:** taking over at a real usage limit, the optional pre-approvals and second opinions in live sessions, and macOS and WSL.
 
 Setup ends with a short test of the block in both apps. Don't skip it.
 
 ## Limits
 
 - **The block is a guardrail, not a security boundary.** It covers shell commands and file edits. An agent with other tools, such as MCP servers, could still change files.
+- **Open sessions inside the project.** File edits are checked wherever a session starts, but shell commands are checked only by the folder they run in.
+- **The handover check can't judge content.** It checks that `HANDOFF.md` is newer than the changed files and names the latest commit and any deleted files. It can't tell whether the text is right.
 - **Some context is always lost.** Hidden reasoning and open tool state don't transfer.
 - **You start the other agent yourself.** Neither app can open a session in the other.
 - **One record per working copy.** It doesn't coordinate several people or machines.

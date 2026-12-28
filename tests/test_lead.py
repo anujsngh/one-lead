@@ -21,7 +21,7 @@ for line in sys.stdin:
         print(json.dumps({"id": 1, "result": {}}), flush=True)
     if msg.get("id") == 2:
         print(json.dumps({"id": 2, "result": {"rateLimits": {
-            "primary": {"usedPercent": %d, "windowDurationMins": 300, "resetsAt": 1798490000},
+            "primary": {"usedPercent": %s, "windowDurationMins": 300, "resetsAt": 1798490000},
             "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 1798900000},
             "rateLimitReachedType": None}}}), flush=True)
 """
@@ -76,11 +76,17 @@ class LeadTest(unittest.TestCase):
     def codex(self, used):
         self.program("codex", FAKE_CODEX % used)
 
-    def claude(self, session, text=None):
+    def handoff(self, text="state"):
+        """Save HANDOFF.md the way the lead should: naming the latest commit."""
+        head = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=self.root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.write("HANDOFF.md", f"Updated after commit {head}\n{text}")
+
+    def claude(self, session, text=None, code=0):
         text = text or (f"Current session: {session}% used (resets 4:59pm)\n"
                         "Current week (all models): 54% used (resets Jan 26 at 1:59pm)\n"
                         "Current week (Fable): 100% used")
-        self.program("claude", f"#!/bin/sh\ncat <<'X'\n{text}\nX\n")
+        self.program("claude", f"#!/bin/sh\ncat <<'X'\n{text}\nX\nexit {code}\n")
 
     def lead(self, *args, cwd=None, stdin=None):
         r = subprocess.run([sys.executable, LEAD, *args], cwd=cwd or self.root, env=self.env, text=True,
@@ -125,11 +131,86 @@ class LeadTest(unittest.TestCase):
                         "cat $(rm a.py)", "cat x & rm y", "lead status && rm a", "git\npush"):
             self.assertFalse(self.allowed("codex", "Bash", command=command), command)
 
+    def test_git_read_options_cannot_hide_output(self):
+        self.ok("take", "claude")
+        for command in ('git diff --out"put"=proof.txt', r"git diff --out\put=proof.txt",
+                        "git diff --out${suffix}=proof.txt", "git log --output=proof.txt"):
+            self.assertFalse(self.allowed("codex", "Bash", command=command), command)
+        for command in ("git log -10", "git status --short", "git diff --stat HEAD"):
+            self.assertTrue(self.allowed("codex", "Bash", command=command), command)
+
+    def test_ordinary_reads_are_allowed(self):
+        self.ok("take", "claude")
+        for command in ('grep "def main" a.py', "rg 'foo|bar$' src", r'grep "a\|b" a.py', "ls *.py", "cat ~/x",
+                        "rg -g '*.py' foo", "git diff HEAD~1", "git log --graph --format='%h %s'",
+                        "git --no-pager log -n 5", "git show HEAD:a.py 2>/dev/null | head -5",
+                        "git status 2>&1", "git log -- 'src/*.py'"):
+            self.assertTrue(self.allowed("codex", "Bash", command=command), command)
+
+    def test_reads_cannot_start_programs_or_hide_options(self):
+        self.ok("take", "claude")
+        for command in ("rg --hostname-bin ./x foo", "rg --pre=./x foo", 'rg --p"re" ./x foo', "rg foo *",
+                        "git diff *", "git diff ''*", "git diff --ext-diff", "git diff {--output=x,y}",
+                        'cat "$(rm a.py)"', "cat 'a' > b", "cat a 2>b", "cat a 2>&1b", "cat 'a", "X=1 git diff",
+                        "cd .. && ls", "git -c x.y=z diff"):
+            self.assertFalse(self.allowed("codex", "Bash", command=command), command)
+
+    def test_only_the_lead_can_give_and_non_lead_cannot_claim(self):
+        self.ok("take", "claude")
+        self.handoff()
+        for command in ("lead give codex done", "lead claim codex", "lead take claude",
+                        "lead status && lead claim codex", "lead take codex extra"):
+            self.assertFalse(self.allowed("codex", "Bash", command=command), command)
+        for command in ("lead status", "lead usage", "lead take codex"):
+            self.assertTrue(self.allowed("codex", "Bash", command=command), command)
+        self.assertTrue(self.allowed("claude", "Bash", command="lead give codex done"))
+        self.ok("give", "codex", "done")
+        self.assertFalse(self.allowed("claude", "Bash", command="lead claim claude"))
+        self.ok("take", "codex")
+        self.assertFalse(self.allowed("claude", "Bash", command="lead give claude done"))
+
     def test_record_is_protected(self):
         self.ok("take", "claude")
-        self.assertFalse(self.allowed("claude", "Bash", command="echo x >> .handoff/lead.log"))
-        self.assertFalse(self.allowed("claude", "Write", file_path=".handoff/lead.log"))
-        self.assertTrue(self.allowed("claude", "Bash", command="cat .handoff/lead.log"))
+        record = ".git/one-lead-record/lead.log"
+        self.assertTrue(os.path.exists(os.path.join(self.root, record)))
+        self.assertFalse(self.allowed("claude", "Bash", command=f"echo x >> {record}"))
+        self.assertFalse(self.allowed("claude", "Bash", command="mv .git/one-lead-record /tmp"))
+        self.assertFalse(self.allowed("claude", "Write", file_path=record))
+        self.assertFalse(self.allowed("claude", "Write", cwd=self.tmp, file_path=f"proj/{record}"))
+        self.assertTrue(self.allowed("claude", "Bash", command=f"cat {record}"))
+
+    def test_record_survives_git_clean(self):
+        self.ok("take", "claude")
+        self.git("clean", "-fdxq")
+        self.assertIn("Lead: claude", self.ok("status"))
+        self.assertFalse(self.edits("codex"))
+
+    def test_record_that_cannot_be_written_is_explained(self):
+        with open(os.path.join(self.root, ".git", "one-lead-record"), "w"):
+            pass
+        self.refused("take", "claude", because="Can't write the switch record")
+
+    def test_edits_from_outside_the_project_are_checked(self):
+        self.ok("take", "claude")
+        plain = os.path.join(self.tmp, "plain")
+        self.make_repo(plain)
+        link = os.path.join(self.tmp, "link.py")
+        os.symlink(os.path.join(self.root, "a.py"), link)
+        for cwd in (self.tmp, plain):
+            new = os.path.join(self.root, "new", "dir", "b.py")
+            for path in (os.path.join(self.root, "a.py"), new, os.path.relpath(new, cwd), link):
+                self.assertFalse(self.allowed("codex", "Edit", cwd, file_path=path), path)
+                self.assertTrue(self.allowed("claude", "Edit", cwd, file_path=path), path)
+            self.assertFalse(self.allowed("codex", "NotebookEdit", cwd, notebook_path=f"{self.root}/n.ipynb"))
+            for line in ("Add File: {}/n.py", "Update File: {}/a.py", "Delete File: {}/a.py",
+                         "Update File: ok.py\n*** Move to: {}/b.py"):
+                patch = "*** Begin Patch\n*** " + line.format(self.root) + "\n*** End Patch"
+                self.assertFalse(self.allowed("codex", "apply_patch", cwd, command=patch), patch)
+            self.assertTrue(self.allowed("codex", "Edit", cwd, file_path="ok.py"))
+
+    def test_working_inside_the_git_folder_is_checked(self):
+        self.ok("take", "claude")
+        self.assertFalse(self.edits("codex", cwd=os.path.join(self.root, ".git")))
 
     def test_block_applies_only_to_projects_that_opted_in(self):
         plain = os.path.join(self.tmp, "plain")
@@ -176,14 +257,14 @@ class LeadTest(unittest.TestCase):
         self.assertFalse(self.edits("codex"))
 
     def test_handover(self):
-        time.sleep(1.1)  # the record has whole seconds, so HANDOFF.md must be clearly older
+        self.handoff("saved just before the takeover")
+        time.sleep(0.02)
         self.ok("take", "claude")
         self.refused("give", "codex", "limit near", because="older")
-        time.sleep(1.1)
-        self.write("HANDOFF.md", "new state")
+        self.handoff("new state")
         self.write("a b.py", "written after the handoff")
         self.refused("give", "codex", "limit near", because="older")
-        self.write("HANDOFF.md", "newest state")
+        self.handoff("newest state")
         self.codex(100)
         self.refused("give", "codex", "limit near", because="out of usage")
         self.codex(10)
@@ -195,8 +276,7 @@ class LeadTest(unittest.TestCase):
 
     def test_handover_that_was_never_picked_up(self):
         self.ok("take", "claude")
-        time.sleep(1.1)
-        self.write("HANDOFF.md", "new state")
+        self.handoff()
         self.ok("give", "codex", "limit near")
         self.ok("take", "claude")
         self.assertTrue(self.edits("claude"))
@@ -206,6 +286,89 @@ class LeadTest(unittest.TestCase):
         self.refused("give", "claude", "x", because="codex isn't the lead")
         self.ok("claim", "codex")
         self.assertTrue(self.edits("codex"))
+
+    def test_handover_needs_the_latest_commit(self):
+        self.ok("take", "claude")
+        self.handoff()
+        self.write("a.py", "y")
+        self.git("commit", "-qam", "work")
+        self.refused("give", "codex", "x", because="latest commit")
+        self.handoff()
+        self.git("add", "HANDOFF.md")
+        self.git("commit", "-qm", "only the handoff")
+        self.ok("give", "codex", "x")
+
+    def test_handover_needs_deleted_files_named(self):
+        os.mkdir(os.path.join(self.root, "old"))
+        for name in ("old/b.py", "old/c.py"):
+            self.write(name, "x")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "more")
+        self.ok("take", "claude")
+        self.handoff("see data.py and old/ideas.md")
+        os.remove(os.path.join(self.root, "a.py"))
+        shutil.rmtree(os.path.join(self.root, "old"))
+        self.refused("give", "codex", "x", because="a.py, old/b.py, old/c.py")
+        self.handoff("deleted a.py and old/.")
+        self.ok("give", "codex", "x")
+
+    def test_handover_only_from_the_main_folder(self):
+        self.ok("take", "claude")
+        self.handoff()
+        tree = os.path.join(self.tmp, "tree")
+        self.git("worktree", "add", "-q", tree, "-b", "helper/x")
+        code, out = self.lead("give", "codex", "x", cwd=tree)
+        self.assertNotEqual(code, 0)
+        self.assertIn("main folder", out)
+        sub = os.path.join(self.root, "sub")
+        os.mkdir(sub)
+        self.assertEqual(self.lead("give", "codex", "x", cwd=sub)[0], 0)
+
+    # failed checks
+
+    def test_handover_is_refused_when_git_status_fails(self):
+        self.ok("take", "claude")
+        self.handoff()
+        self.program("git", f"""#!/bin/sh
+[ "$1" = status ] && exit 1
+exec {shutil.which("git")} "$@"
+""")
+        self.refused("give", "codex", "x", because="git status failed")
+
+    def test_failed_claude_check_is_unknown(self):
+        self.ok("take", "claude")
+        self.claude(100, code=1)
+        self.refused("take", "codex", because="unknown")
+
+    def test_reads_the_usage_text_of_claude_code_2_1_358(self):
+        self.claude(0, text="""You are currently using your subscription to power your Claude Code usage
+
+Current session: 1% used · 27m of 5h · resets Dec 29, 6:30am (Asia/Kolkata)
+Current week (all models): 76% used · day 2 of 7 · resets Jan 3, 2027, 2:30pm (Asia/Kolkata)
+Current week (Fable): 100% used · resets Jan 3, 2027, 2:30pm (Asia/Kolkata)
+
+Last 24h · 33 requests · 1 session
+  60%  Start fresh when you switch tasks · run /clear""")
+        out = self.ok("usage")
+        self.assertIn("claude: Current session 1% used, resets Dec 29, 6:30am (Asia/Kolkata)\n", out)
+        self.assertIn("claude: Current week 76% used, resets Jan 3, 2027, 2:30pm (Asia/Kolkata)\n", out)
+        self.assertNotIn("100%", out)
+        self.claude(30)
+        self.assertIn("claude: Current session 30% used, resets 4:59pm\n", self.ok("usage"))
+
+    def test_malformed_codex_usage_is_unknown(self):
+        self.ok("take", "codex")
+        for used in ("None", '"100"', "True", "[]", "-1"):
+            self.codex(used)
+            self.refused("take", "claude", because="unknown")
+            self.assertIn("codex: unknown", self.ok("usage"))
+
+    def test_old_records_without_fractions_still_work(self):
+        self.ok("take", "claude")
+        with open(os.path.join(self.root, ".git", "one-lead-record", "lead.log"), "w") as f:
+            f.write("2026-01-15 14:05:12 | claude | took over | first lead\n")
+        self.handoff()
+        self.ok("give", "codex", "x")
 
     # the templates agree with each other
 

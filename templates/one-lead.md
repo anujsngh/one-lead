@@ -8,15 +8,19 @@ How Claude Code and Codex share this project. The short rules are in `AGENTS.md`
 | --- | --- |
 | `lead status` | Shows who leads and the last five switches |
 | `lead usage` | Shows how much of both plans is used |
-| `lead give codex "reason"` | Claude hands over. Refused if `HANDOFF.md` is older than the latest change, or Codex is out of usage |
+| `lead give codex "reason"` | Claude hands over. Refused if `HANDOFF.md` is older than a changed file, doesn't name the latest commit and any deleted files, or Codex is out of usage |
 | `lead take codex` | Codex takes over. Works after a handover, or when Claude is out of usage |
-| `lead claim codex` | Codex takes over because the user said so |
+| `lead claim codex` | The user runs this in their own terminal to make Codex the lead. Agents that don't lead can't run it |
 
-Each works the other way round with `claude`. The record is `.handoff/lead.log`. It belongs to this working copy and stays out of Git.
+Each works the other way round with `claude`. The record is `.git/one-lead-record/lead.log`. It belongs to this working copy, is never committed, and survives `git clean`.
+
+Run `lead give` from the main folder, not from a helper worktree. The agent that doesn't lead can use `cat`, `head`, `tail`, `ls`, `pwd`, `wc`, `grep`, `rg` and `git status`, `log`, `diff` and `show`. Commands with variables, redirects to files or unusual options are blocked, so keep them simple. Open sessions inside the project: shell commands are checked only by the folder they run in.
+
+Codex's sandbox can't write to `.git` and has no network by default. So `lead take codex`, `lead give claude` and `lead usage` have to run outside it, which needs approval unless the pre-approvals are installed. Inside it, usage shows as unknown. If Codex's automatic review rejects `lead take codex`, that isn't a refusal by `lead`: the user can approve the command, or run it in their own terminal.
 
 ## Switching
 
-**Planned.** The lead finishes its step, runs the tests, updates `HANDOFF.md`, commits tested work, runs `lead give` and stops. The user opens the other agent in the same folder and sends the takeover prompt.
+**Planned.** The lead finishes its step, runs the tests, commits tested work, updates `HANDOFF.md` with the hash of that commit and any deleted files, runs `lead give` and stops. `HANDOFF.md` can stay uncommitted, or get a commit of its own. The user opens the other agent in the same folder and sends the takeover prompt.
 
 **Sudden stop at a limit.** End the old session first, because it may still be running. Don't discard uncommitted changes: they are the half-finished work. `lead take` checks that the old lead is out of usage and records the switch. The new lead marks anything it can't explain as unknown.
 

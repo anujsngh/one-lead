@@ -16,7 +16,7 @@ prefix_rule(
 prefix_rule(
     pattern = ["lead", "claim"],
     decision = "prompt",
-    justification = "Taking over early needs the user's approval",
+    justification = "Only the user may approve taking over early",
 )
 prefix_rule(
     pattern = ["git", "push"],

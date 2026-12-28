@@ -8,6 +8,7 @@
 ## State
 - Done: <last finished step>
 - In progress: <what is half done, and in which files>
+- Deleted, not committed yet: <paths, or "none">
 - Next step: <one concrete action>
 
 ## Tests

@@ -4,7 +4,7 @@
   lead status                 who leads now, and the last switches
   lead usage                  how much of each plan limit is used
   lead take  AGENT            take over, if handed over or the lead is out of usage
-  lead claim AGENT            take over because the user said so
+  lead claim AGENT            take over because the user said so. The user runs this
   lead give  AGENT "reason"   hand the lead over to AGENT
   lead guard AGENT            hook: block AGENT's edits and commands unless it leads
   lead version                the installed version
@@ -17,24 +17,50 @@ import datetime, fcntl, json, os, queue, re, subprocess, sys, threading
 VERSION = "0.1.0"
 MARKER = "<!-- one-lead:begin"
 OTHER = {"claude": "codex", "codex": "claude"}
-READ_ONLY = {"cat", "head", "tail", "ls", "pwd", "wc", "grep", "rg", "lead"}
+RECORD = "one-lead-record"  # kept in Git's own folder, where git clean can't delete it
+
+# What the agent that doesn't lead may run. cd is left out on purpose: the check goes by the
+# session's folder, so changing it could lead out of the project.
+READ_ONLY = {"cat", "head", "tail", "ls", "pwd", "wc", "grep", "rg"}
 READ_ONLY_GIT = {"status", "log", "diff", "show"}
+# Only these options, because others can write a file or start a program.
+GIT_OPTION = re.compile(
+    r"--|-\d+|-[bpswzMSGLnU]|-[nU]\d+|-[LSG].+|-u(no|normal|all)?"
+    r"|--(short|branch|oneline|stat|numstat|shortstat|summary|name-only|name-status|cached|staged"
+    r"|patch|no-patch|graph|all|decorate|no-color|first-parent|merges|no-merges|follow|reverse"
+    r"|abbrev-commit|ignore-all-space|raw|word-diff|porcelain|merge-base|no-ext-diff|no-renames)"
+    r"|--(stat|porcelain|format|pretty|author|since|until|after|before|grep|max-count|diff-filter"
+    r"|unified|color|date|decorate|untracked-files|word-diff)=.*", re.S)
+# ripgrep runs the program that these name.
+RG_PROGRAM = re.compile(r"--(pre|hostname-bin)\b")
+# The shell syntax the check understands. Anything else, such as $, `, >, & or \, is refused.
+SHELL = re.compile(r"""
+    (?P<end>&&|\|\||[;|\n])
+  | (?P<skip>[ \t]+|2>(?:&1|/dev/null)(?![^\s;|&]))
+  | (?P<word>(?:'[^']*'|"(?:[^"$`\\]|\\[^"$`\\\n])*"|[\w./:@=,+^%~*?\[\]-]+)+)""", re.X)
+QUOTED = re.compile(r"""'([^']*)'|"([^"]*)\"""")
 
 
 def git(*args, cwd=None):
-    r = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+    r = subprocess.run(["git", *args], cwd=cwd, text=True, errors="surrogateescape", capture_output=True)
     return r.stdout.rstrip("\n") if r.returncode == 0 else None
 
 
+def git_folder(cwd=None, flag="--git-common-dir"):
+    """Git's own folder. The common one is shared by all worktrees."""
+    path = git("rev-parse", flag, cwd=cwd)
+    return path and os.path.realpath(os.path.join(cwd or os.getcwd(), path))
+
+
 def project(cwd=None):
-    """The main folder, even when called from a helper worktree."""
-    top = git("rev-parse", "--show-toplevel", cwd=cwd)
-    if not top:
+    """The main folder, even when called from a helper worktree or inside .git."""
+    common = git_folder(cwd)
+    if not common:
         return None
-    base = cwd or os.getcwd()
-    own, common = (os.path.realpath(os.path.join(base, git("rev-parse", flag, cwd=cwd)))
-                   for flag in ("--git-dir", "--git-common-dir"))
-    return top if own == common else os.path.dirname(common)
+    top = git("rev-parse", "--show-toplevel", cwd=cwd)
+    if top and git_folder(cwd, "--git-dir") == common:
+        return top
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else top
 
 
 def opted_in(root):
@@ -49,9 +75,13 @@ def opted_in(root):
 
 # ---------- the record ----------
 
+def record_folder(root):
+    return os.path.join(git_folder(root), RECORD)
+
+
 def read_log(root):
     try:
-        with open(os.path.join(root, ".handoff", "lead.log")) as f:
+        with open(os.path.join(record_folder(root), "lead.log")) as f:
             return [l.rstrip("\n").split(" | ", 3) for l in f if l.count(" | ") >= 3]
     except FileNotFoundError:
         return []
@@ -67,8 +97,9 @@ def state(root):
 
 
 def write_log(root, agent, event, note):
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with open(os.path.join(root, ".handoff", "lead.log"), "a") as f:
+    # Fractions of a second matter: HANDOFF.md must be newer than the takeover.
+    now = datetime.datetime.now().isoformat(" ", "microseconds")
+    with open(os.path.join(record_folder(root), "lead.log"), "a") as f:
         f.write(f"{now} | {agent} | {event} | {' '.join(note.split())}\n")
 
 
@@ -77,6 +108,8 @@ def write_log(root, agent, event, note):
 def claude_usage():
     r = subprocess.run(["claude", "-p", "/usage"], text=True, capture_output=True,
                        stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"claude -p /usage failed with exit code {r.returncode}")
     windows, label = [], ""
     for line in r.stdout.splitlines():
         if line.strip().lower().startswith("current "):
@@ -86,9 +119,11 @@ def claude_usage():
         if used and re.match(r"current (session|week \(all)", label, re.I):
             name = re.match(r"current (session|week)", label, re.I).group(0)
             windows.append([name, float(used.group(1)), ""])
-        reset = re.search(r"resets?\s+(.+?)\)?\s*$", line, re.I)
+        reset = re.search(r"resets?\s+(.+?)\s*$", line, re.I)
         if reset and windows and not windows[-1][2]:
-            windows[-1][2] = reset.group(1)
+            when = reset.group(1)
+            # Drop the bracket of "(resets 4:59pm)", but keep the one of "4:59pm (Asia/Kolkata)".
+            windows[-1][2] = when[:-1] if when.endswith(")") and "(" not in when else when
     if not windows:
         raise RuntimeError("no plan limits in the output of claude -p /usage")
     return windows
@@ -123,6 +158,9 @@ def codex_usage():
     for key in ("primary", "secondary"):
         w = limits.get(key)
         if w:
+            # Anything but a plain number means the format changed, so don't guess.
+            if type(w["usedPercent"]) not in (int, float) or not w["usedPercent"] >= 0:
+                raise RuntimeError(f"unexpected usage figure from codex: {w['usedPercent']!r}")
             hours = (w.get("windowDurationMins") or 0) / 60
             name = f"{hours / 24:g}-day window" if hours >= 48 else f"{hours:g}-hour window"
             at = w.get("resetsAt")
@@ -139,8 +177,8 @@ def usage(agent):
     """Return (windows, error)."""
     try:
         return (claude_usage if agent == "claude" else codex_usage)(), None
-    except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
-        return [], str(e)
+    except Exception as e:  # whatever went wrong, the usage is unknown
+        return [], f"{type(e).__name__}: {e}" if not isinstance(e, RuntimeError) else str(e)
 
 
 def out_of_usage(agent):
@@ -165,7 +203,7 @@ def cmd_status(root):
     else:
         print("Lead: nobody yet.")
     for row in read_log(root)[-5:]:
-        print("  " + " | ".join(row))
+        print("  " + " | ".join([row[0][:19], *row[1:]]))
 
 
 def cmd_usage():
@@ -193,12 +231,28 @@ def cmd_take(root, agent, by_user):
         if not out:
             sys.exit(f"Not taken: {other} is the lead and hasn't handed over. "
                      + (f"{why[0].upper()}{why[1:]}." if out is False else f"Its usage is unknown: {why}.")
-                     + f"\nStop here and ask the user. If they agree, run: lead claim {agent}")
+                     + f"\nStop here. To approve, the user can run lead claim {agent} in their terminal.")
         note = why
     write_log(root, agent, "took over", note)
     print(f"{agent} is now the lead ({note}).\n"
           "Before you edit: read HANDOFF.md, then run git status, git log -10 and git diff HEAD.\n"
           "Files may have changed since you last worked here, so don't rely on your older chat.")
+
+
+def names_current_commit(root, text):
+    """Whether the text names a commit with the same files as HEAD, apart from HANDOFF.md."""
+    if git("rev-parse", "--verify", "HEAD", cwd=root) is None:
+        return True  # no commits yet
+    return any(git("diff-tree", "-r", "--quiet", commit, "HEAD", "--", ".", ":(exclude)HANDOFF.md",
+                   cwd=root) is not None
+               for commit in set(re.findall(r"\b[0-9a-f]{7,64}\b", text)))
+
+
+def names_path(text, path):
+    """Whether the text names the path, or a folder above it with a slash at the end."""
+    parts = path.split("/")
+    names = [path] + ["/".join(parts[:i]) + "/" for i in range(1, len(parts))]
+    return any(re.search(rf"(?<![\w./-]){re.escape(name)}(?![\w/-]|\.\w)", text) for name in names)
 
 
 def cmd_give(root, to, reason):
@@ -207,15 +261,33 @@ def cmd_give(root, to, reason):
         sys.exit(f"Not handed over: {me} isn't the lead.")
     if not reason.strip():
         sys.exit("Not handed over: give a reason.")
+    if git("rev-parse", "--show-toplevel") != root:
+        sys.exit(f"Not handed over: run this from the main folder, {root}. Only its files are checked.")
     handoff = os.path.join(root, "HANDOFF.md")
     if not os.path.exists(handoff):
         sys.exit("Not handed over: HANDOFF.md is missing.")
+    changed = git("status", "--porcelain", "-uall", "--no-renames", "-z", cwd=root)
+    if changed is None:
+        sys.exit("Not handed over: git status failed, so HANDOFF.md can't be checked.")
     saved = os.path.getmtime(handoff)
-    started = datetime.datetime.strptime(read_log(root)[-1][0], "%Y-%m-%d %H:%M:%S").timestamp()
-    changed = (git("status", "--porcelain", "-uall", "--no-renames", "-z", cwd=root) or "").split("\0")
-    paths = [os.path.join(root, c[3:]) for c in changed if c and c[3:] != "HANDOFF.md"]
-    if saved < started or any(os.path.exists(p) and os.path.getmtime(p) > saved for p in paths):
+    started = datetime.datetime.fromisoformat(read_log(root)[-1][0]).timestamp()
+    paths = [c[3:] for c in changed.split("\0") if c and c[3:] != "HANDOFF.md"]
+    deleted = [p for p in paths if not os.path.lexists(os.path.join(root, p))]
+    if saved < started or any(os.lstat(os.path.join(root, p)).st_mtime > saved
+                              for p in paths if p not in deleted):
         sys.exit("Not handed over: HANDOFF.md is older than your latest work. Update it first.")
+    # Commits and deletions leave no file date to compare, so HANDOFF.md has to name them.
+    with open(handoff, encoding="utf-8", errors="surrogateescape") as f:
+        text = f.read()
+    if not names_current_commit(root, text):
+        sys.exit("Not handed over: HANDOFF.md doesn't name the latest commit, "
+                 + git("rev-parse", "--short=7", "HEAD", cwd=root)
+                 + ". Check that it covers that commit, then add the hash.")
+    missing = [p for p in deleted if not names_path(text, p)]
+    if missing:
+        sys.exit("Not handed over: HANDOFF.md doesn't mention these deleted files: "
+                 + ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if missing[5:] else "")
+                 + ". Name each one, or its folder with a slash at the end.")
     out, why = out_of_usage(to)
     if out:
         sys.exit(f"Not handed over: {why}. Save your state and wait, or ask the user.")
@@ -224,46 +296,91 @@ def cmd_give(root, to, reason):
           + (f"\nNote: couldn't check {to}'s usage ({why})." if out is None else ""))
 
 
-def is_read_only(command):
-    if re.search(r"[<>`]|\$\(|--output|--pre\b|(?<!&)&(?!&)", command):
+def split_commands(command):
+    """Split a command line into lists of words, or return None if it uses other shell syntax."""
+    commands, at = [[]], 0
+    while at < len(command):
+        m = SHELL.match(command, at)
+        if not m:
+            return None
+        at = m.end()
+        if m["end"]:
+            commands.append([])
+        elif m["word"]:
+            word = QUOTED.sub(lambda q: q[1] or q[2] or "", m["word"])
+            # An unquoted pattern can match a file whose name is an option.
+            if re.search(r"[*?[]", QUOTED.sub("", m["word"])) and word[0] in "-*?[":
+                word = "-*"
+            commands[-1].append(word)
+    return [words for words in commands if words]
+
+
+def is_read_only(command, agent):
+    commands = split_commands(command)
+    if commands is None:
         return False
-    for part in re.split(r"&&|\|\||[;|\n]", command):
-        words = part.split()
-        if not words:
-            continue
-        if words[0] == "git":
-            if len(words) < 2 or words[1] not in READ_ONLY_GIT:
+    for name, *args in commands:
+        if name == "lead":
+            if args not in (["status"], ["usage"], ["take", agent]):
                 return False
-        elif words[0] not in READ_ONLY:
+        elif name == "git":
+            if args[:1] == ["--no-pager"]:
+                args = args[1:]
+            if not args or args[0] not in READ_ONLY_GIT:
+                return False
+            if any(a.startswith("-") and not GIT_OPTION.fullmatch(a) for a in args[1:]):
+                return False
+        elif name not in READ_ONLY:
+            return False
+        elif name == "rg" and any(a == "-*" or RG_PROGRAM.match(a) for a in args):
             return False
     return True
+
+
+def edit_targets(args, cwd):
+    """Full paths of the files that an edit changes. Codex names them inside its patch."""
+    names = [args.get("file_path"), args.get("notebook_path")]
+    names += re.findall(r"^\s*\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$",
+                        args.get("command", ""), re.M)
+    return [os.path.realpath(os.path.join(cwd, name)) for name in names if name]
+
+
+def existing_folder(path):
+    while not os.path.isdir(path):
+        path = os.path.dirname(path)
+    return path
 
 
 def cmd_guard(agent):
     """Exit 0 allows the call. Exit 2 blocks it and shows the reason to the agent."""
     call = json.load(sys.stdin)
-    root = project(call.get("cwd"))
-    if not root or not opted_in(root):
-        return
     args = call.get("tool_input") or {}
-    if call.get("tool_name") == "Bash" and is_read_only(args.get("command", "")):
+    cwd = os.path.abspath(call.get("cwd") or ".")
+    command = args.get("command", "") if call.get("tool_name") == "Bash" else None
+    targets = edit_targets(args, cwd) if command is None else []
+    # An edit counts for the project of each file too, wherever the session was opened.
+    roots = {project(existing_folder(path)) for path in [cwd, *targets]}
+    roots = sorted(root for root in roots if root and opted_in(root))
+    if not roots or command is not None and is_read_only(command, agent):
         return
-    if "lead.log" in args.get("command", "") + args.get("file_path", ""):
+    if RECORD in "\n".join(targets if command is None else [command]):
         sys.stderr.write("Blocked: only the lead command may change the switch record.\n")
         sys.exit(2)
-    lead, offered = state(root)
-    if lead == agent:
-        return
-    if lead:
-        why = f"{lead} took over and is the lead"
-    elif offered:
-        why = f"the lead was handed over to {offered}"
-    else:
-        why = "nobody has taken the lead yet"
-    sys.stderr.write(
-        f"Blocked: {why}, so {agent} may only read. Don't work around this. "
-        f"To continue, run: lead take {agent}. If that is refused, stop and tell the user.\n")
-    sys.exit(2)
+    for root in roots:
+        lead, offered = state(root)
+        if lead == agent:
+            continue
+        if lead:
+            why = f"{lead} took over and is the lead"
+        elif offered:
+            why = f"the lead was handed over to {offered}"
+        else:
+            why = "nobody has taken the lead yet"
+        sys.stderr.write(
+            f"Blocked: {why} in {root}, so {agent} may only read there, with simple commands. "
+            f"Don't work around this. To continue, run: lead take {agent}. "
+            "If that is refused, stop and tell the user.\n")
+        sys.exit(2)
 
 
 def main(argv):
@@ -283,8 +400,15 @@ def main(argv):
         sys.exit("Not inside a Git project.")
     if cmd == "status":
         return cmd_status(root)
-    os.makedirs(os.path.join(root, ".handoff"), exist_ok=True)
-    with open(os.path.join(root, ".handoff", "lead.lock"), "w") as lock:
+    folder = record_folder(root)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        lock = open(os.path.join(folder, "lead.lock"), "w")
+    except OSError as e:
+        sys.exit(f"Can't write the switch record in {folder}: {e.strerror}.\n"
+                 "This is not a refusal by lead: a sandbox probably blocked the file. "
+                 "Ask the user to approve running this same command outside the sandbox.")
+    with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if cmd == "give":
             cmd_give(root, rest[0], rest[1])

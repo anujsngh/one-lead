@@ -11,11 +11,11 @@ push. Edit only if the brief says "Edits allowed", and only the files it lists.
 ### Who leads
 - Run lead status to see who leads.
 - If you don't lead, run lead take <claude or codex, whichever you are> before you
-  edit. If it is refused, stop and ask the user. Use lead claim instead only when the
-  user told you to take over.
+  edit. If it is refused, stop. To approve the takeover, the user can run
+  lead claim <your agent name> in their own terminal.
 - After taking over, do the checks it prints, then continue from the next step in
   HANDOFF.md.
-- Never work around a blocked command, and never edit .handoff/lead.log.
+- Never work around a blocked command, and never change the switch record yourself.
 
 ### While you lead
 - Start each session by reading HANDOFF.md, then run git status and git log -5.
@@ -28,8 +28,9 @@ push. Edit only if the brief says "Edits allowed", and only the files it lists.
   - Below 80%: work normally.
   - 80% to 95%: keep working, save HANDOFF.md after every step, and start only steps
     you can finish.
-  - 95% or more: finish the step, commit tested work, update HANDOFF.md, run
-    lead give <other agent> "reason", then stop and tell the user.
+  - 95% or more: finish the step, commit tested work, then update HANDOFF.md with that
+    commit's hash and any deleted files. Run lead give <other agent> "reason", then
+    stop and tell the user.
   - If that window resets within 30 minutes, or the other agent is out too, save
     HANDOFF.md and wait instead.
 - If usage is unknown, say so. Don't guess.
