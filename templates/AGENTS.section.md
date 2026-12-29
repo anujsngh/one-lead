@@ -1,4 +1,4 @@
-<!-- one-lead:begin v0.1.1 -->
+<!-- one-lead:begin v0.2.0 -->
 ## Working with a second agent
 
 Claude Code and Codex take turns leading this project. Only the lead edits. A hook

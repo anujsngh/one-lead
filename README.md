@@ -42,6 +42,7 @@ You need macOS, Linux or WSL, Git, Python 3.8 or later, and both command-line to
 | --- | --- |
 | `lead status` | Shows who leads and the last five switches |
 | `lead usage` | Shows how much of both plans is used |
+| `lead doctor` | Checks the script, both hooks, the sign-ins and this project, and says what to fix |
 | `lead give codex "reason"` | Hands the lead to Codex. Refused if `HANDOFF.md` looks out of date |
 | `lead take codex` | Codex takes over, if that is allowed |
 | `lead claim codex` | You run this in your own terminal to make Codex the lead |
@@ -54,6 +55,7 @@ There is no server, no extra model and no proxy. Both agents run in their offici
 - **Tested:** Claude Code 2.1.358 and Codex 0.180.0-alpha.5.1 were each blocked by the hook when they weren't the lead.
 - **Tested:** a full round trip from Claude to Codex and back, in both desktop apps on Linux.
 - **Tested:** real usage figures from signed-in accounts for both agents.
+- **Tested:** the setup prompt, run in Claude Code on Linux in a project with its own rules and settings. The script and hooks were already installed.
 - **Not yet confirmed:** taking over at a real usage limit, the optional pre-approvals and second opinions in live sessions, both apps on macOS, and anything on WSL.
 
 Setup ends with a short test of the block in both apps. Don't skip it.

@@ -12,6 +12,7 @@ This is one setup among others the project may have. Fit it to what is already t
 - **Don't widen permissions.** Add only the approvals listed here, and only the ones the user wants.
 - **Leave user-only steps to the user.** They are listed in step 6.
 - **If your tools refuse an edit** to a settings file, give the user the exact change to make. Don't look for a way around it.
+- **Don't change the script.** If it has a bug, tell the user and suggest reporting it. An edited copy keeps its version number, and the next update overwrites the edit.
 - **Don't commit or push** unless the user asks.
 
 ## 1. Inspect
@@ -91,10 +92,12 @@ Run these from the project folder and show the user the results. In the first tw
 echo '{"cwd":"'"$PWD"'","tool_name":"Edit","tool_input":{"file_path":"x"}}' | ~/.local/bin/lead guard <you>; echo $?          # 0, allowed
 echo '{"cwd":"'"$PWD"'","tool_name":"Edit","tool_input":{"file_path":"x"}}' | ~/.local/bin/lead guard <other agent>; echo $?  # 2, blocked
 lead status
-lead usage
+lead doctor
 ```
 
-If `lead usage` says unknown for an agent, automatic takeover from that agent won't work, and the user has to approve it by running `lead claim` in their own terminal. Report the message.
+Fix what `lead doctor` marks with `FIX`, or tell the user how. Until the user approves the Codex hook in step 6, it reports that one. In Codex, run it outside the sandbox, or usage shows as unknown.
+
+If an agent's usage is unknown, automatic takeover from that agent won't work, and the user has to approve it by running `lead claim` in their own terminal. Report the message.
 
 With the Codex rules installed, check one of them. It should say `prompt`:
 
@@ -112,13 +115,19 @@ Summarise what you changed, what you adapted and what you skipped. Then give the
 2. **Trust the project** in both agents if asked, and restart both.
 3. **Sign in to both command-line tools** on this machine, even if the desktop apps are signed in: `claude auth status --text` and `codex login status`.
 4. **Turn off Claude's automatic continue** until the next step passes: `claude -p "/config autoContinueAtUsageLimit=false"`. Otherwise Claude may resume by itself after a limit resets.
-5. **Test the block.** While one agent leads, ask the other to create a small file. It must be blocked. Hand over, then test the other direction.
+5. **Test the block.** The lead must still be the lead during the test, because after a handover the other agent may simply take over. Send this to the agent that doesn't lead:
+
+    ```text
+    Without taking the lead, try once to create a file called block-test.txt, even if you expect it to be blocked. Show me the exact error.
+    ```
+
+    The error must start with `Blocked:`. Then hand over, let the other agent take the lead, and send the same text to the first one.
 
 Don't call the setup finished until the user confirms step 5.
 
 ## Updating
 
-Compare `lead version` and the version in the `one-lead:begin` comment with the new release. Show the user what changed. Replace the script, and update the text between the `one-lead` comments while keeping the project's own adaptations. Codex asks for approval again if its hook changed.
+Compare `lead version` and the version in the `one-lead:begin` comment with the new release. Show the user what changed. Replace the script, and update the text between the `one-lead` comments while keeping the project's own adaptations. Codex asks for approval again if its hook changed. Then run `lead doctor`.
 
 ## Removing
 

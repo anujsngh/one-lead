@@ -1,7 +1,7 @@
 prefix_rule(
-    pattern = ["lead", ["status", "usage"]],
+    pattern = ["lead", ["status", "usage", "doctor"]],
     decision = "allow",
-    justification = "Shows the lead and the plan limits",
+    justification = "Shows the lead, the plan limits and the setup",
 )
 prefix_rule(
     pattern = ["lead", "take", "codex"],

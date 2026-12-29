@@ -425,6 +425,19 @@ Last 24h · 33 requests · 1 session
 """)
             self.assertIn(because, self.ok("usage"))
 
+    def test_claude_usage_is_the_plans_even_with_an_api_key_set(self):
+        self.program("claude", """#!/bin/sh
+if [ -n "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" ]; then
+    echo "Estimated cost: 0.0000"
+else
+    echo "Current session: 30% used"
+fi
+""")
+        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
+            self.env[name] = "x"
+            self.assertIn("claude: Current session 30% used", self.ok("usage"), name)
+            del self.env[name]
+
     def test_malformed_codex_usage_is_unknown(self):
         self.ok("take", "codex")
         for used in ("None", '"100"', "True", "[]", "-1"):
@@ -438,6 +451,87 @@ Last 24h · 33 requests · 1 session
             f.write("2026-01-15 14:05:12 | claude | took over | first lead\n")
         self.handoff()
         self.ok("give", "codex", "x")
+
+    # doctor
+
+    def install(self):
+        """A complete setup in its own home folder."""
+        home = os.path.join(self.tmp, "home")
+        for name in (".local/bin", ".claude", ".codex"):
+            os.makedirs(os.path.join(home, name))
+        self.env.update(HOME=home, PATH=os.path.join(home, ".local", "bin") + os.pathsep + self.env["PATH"])
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY"):
+            self.env.pop(name, None)
+        shutil.copy(LEAD, os.path.join(home, ".local", "bin", "lead"))
+        shutil.copy(os.path.join(TEMPLATES, "claude-user-hook.json"), os.path.join(home, ".claude", "settings.json"))
+        hooks = os.path.join(home, ".codex", "hooks.json")
+        shutil.copy(os.path.join(TEMPLATES, "codex-user-hook.json"), hooks)
+        with open(os.path.join(home, ".codex", "config.toml"), "w") as f:
+            f.write(f'[a]\nb = 1\n\n[hooks.state."{hooks}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:1"\n\n[c]\n')
+        return home
+
+    def change(self, path, old, new):
+        with open(path) as f:
+            text = f.read()
+        self.assertIn(old, text)
+        with open(path, "w") as f:
+            f.write(text.replace(old, new))
+
+    def fixes(self, cwd=None):
+        code, out = self.lead("doctor", cwd=cwd)
+        found = re.findall(r"^  FIX +(.*)$", out, re.M)
+        self.assertEqual(code, 1 if found else 0, out)
+        return found
+
+    def test_doctor_accepts_a_complete_setup(self):
+        self.install()
+        for step in ((), ("take", "claude"), ("give", "codex", "x"), ("take", "codex")):
+            if step[:1] == ("give",):
+                self.handoff()
+            if step:
+                self.ok(*step)
+            self.assertEqual(self.fixes(), [])
+        self.assertIn("claude: the hook runs, and blocks edits", self.ok("doctor"))
+        self.assertIn("codex: the hook runs, and allows edits", self.ok("doctor"))
+        self.assertIn("nothing is blocked here", self.lead("doctor", cwd=self.tmp)[1])
+        self.assertTrue(self.allowed("claude", "Bash", command="lead doctor"))
+
+    def test_doctor_changes_nothing(self):
+        self.install()
+        self.ok("doctor")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".git", "one-lead-record")))
+        self.assertEqual(sorted(os.listdir(self.root)), [".git", ".gitignore", "AGENTS.md", "HANDOFF.md", "a.py"])
+
+    def test_doctor_finds_hook_problems(self):
+        claude, codex = ".claude/settings.json", ".codex/hooks.json"
+        for path, old, new, because in (
+                (claude, "guard claude", "guard nobody", "no lead hook"),
+                (claude, "Edit|Write|", "Write|", "doesn't name Edit"),
+                (claude, " || exit 2", "", "doesn't end in || exit 2"),
+                (claude, '{\n  "hooks"', '{\n  "disableAllHooks": true,\n  "hooks"', "disableAllHooks is on"),
+                (claude, "{", "", "can't read the hooks"),
+                (claude, '"\\"$HOME', '"true || \\"$HOME', "should block edits here"),
+                (codex, "Bash|apply_patch", "Bash", "doesn't name apply_patch"),
+                (".codex/config.toml", "trusted_hash", "other", "isn't approved"),
+                (".codex/config.toml", "trusted_hash", "enabled = false\ntrusted_hash", "turned off")):
+            home = self.install()
+            self.change(os.path.join(home, path), old, new)
+            self.assertIn(because, "\n".join(self.fixes()), (path, new))
+            shutil.rmtree(home)
+
+    def test_doctor_finds_script_usage_and_project_problems(self):
+        home = self.install()
+        self.change(os.path.join(home, ".local", "bin", "lead"), "import datetime", "# edited\nimport datetime")
+        self.assertIn("was changed", "\n".join(self.fixes()))
+        self.change(os.path.join(home, ".local", "bin", "lead"), 'VERSION = "', 'VERSION = "9.')
+        self.claude(0, text="Estimated cost: $0.0000")
+        self.write("CLAUDE.md", "rules")
+        os.remove(os.path.join(self.root, "HANDOFF.md"))
+        found = "\n".join(self.fixes())
+        for because in ("is version 9.", "claude: usage is unknown", "doesn't import AGENTS.md", "HANDOFF.md is missing"):
+            self.assertIn(because, found)
+        os.remove(os.path.join(home, ".local", "bin", "lead"))
+        self.assertIn("is missing or can't be run", "\n".join(self.fixes()))
 
     # the templates agree with each other
 

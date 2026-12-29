@@ -3,6 +3,7 @@
     "allow": [
       "Bash(lead status)",
       "Bash(lead usage)",
+      "Bash(lead doctor)",
       "Bash(lead take claude)",
       "Bash(lead give codex *)",
       "Bash(codex exec --disable hooks --ignore-rules --sandbox read-only \"You are the helper. Read .handoff/brief.md and do what it asks.\")"

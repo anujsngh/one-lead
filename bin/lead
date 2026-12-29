@@ -3,6 +3,7 @@
 
   lead status                 who leads now, and the last switches
   lead usage                  how much of each plan limit is used
+  lead doctor                 check the setup: script, hooks, sign-ins and this project
   lead take  AGENT            take over, if handed over or the lead is out of usage
   lead claim AGENT            take over because the user said so. The user runs this
   lead give  AGENT "reason"   hand the lead over to AGENT
@@ -12,9 +13,9 @@
 AGENT is claude or codex. The block applies only to projects that opted in: those
 with a switch record, or with the one-lead section in AGENTS.md.
 """
-import datetime, fcntl, json, os, queue, re, subprocess, sys, threading
+import datetime, fcntl, filecmp, json, os, queue, re, shutil, subprocess, sys, threading
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 MARKER = "<!-- one-lead:begin"
 OTHER = {"claude": "codex", "codex": "claude"}
 RECORD = "one-lead-record"  # kept in Git's own folder, where git clean can't delete it
@@ -95,14 +96,20 @@ def lead_projects(folder):
     return found
 
 
-def other_changes(root):
-    """Worktrees and nested repositories with uncommitted work, up to three folders deep."""
-    repos = [root]
+def nested_repos(root):
+    """Repositories inside the project that count as part of it, up to three folders deep."""
+    repos = []
     for folder, dirs, files in os.walk(root):
         if folder != root and ".git" in dirs + files and not opted_in(folder):
             repos.append(folder)
         deep = os.path.relpath(folder, root).count(os.sep) >= 2
         dirs[:] = [] if deep else [d for d in dirs if d not in (".git", "node_modules")]
+    return repos
+
+
+def other_changes(root):
+    """Worktrees and nested repositories with uncommitted work."""
+    repos = [root, *nested_repos(root)]
     trees = set(repos)
     for repo in repos:
         for entry in (git("worktree", "list", "--porcelain", cwd=repo) or "").split("\n\n"):
@@ -158,8 +165,12 @@ def write_log(root, agent, event, note):
 # ---------- plan usage ----------
 
 def claude_usage():
+    # With an API key or token set, Claude ignores the plan sign-in and shows no plan limits.
+    # Without the address of a gateway, the sign-in can't be sent there instead.
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")}
     r = subprocess.run(["claude", "-p", "/usage"], text=True, capture_output=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
+                       stdin=subprocess.DEVNULL, timeout=60, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"claude -p /usage failed with exit code {r.returncode}")
     windows, label = [], ""
@@ -178,7 +189,7 @@ def claude_usage():
             windows[-1][2] = when[:-1] if when.endswith(")") and "(" not in when else when
     if not windows:
         r = subprocess.run(["claude", "auth", "status"], text=True, capture_output=True,
-                           stdin=subprocess.DEVNULL, timeout=30)
+                           stdin=subprocess.DEVNULL, timeout=30, env=env)
         try:
             signed_in = json.loads(r.stdout)["loggedIn"]
         except (ValueError, KeyError, TypeError):
@@ -212,7 +223,7 @@ def codex_usage():
         ask({"method": "initialized"})
         limits = ask({"method": "account/rateLimits/read", "id": 2})["rateLimits"]
     except queue.Empty:
-        raise RuntimeError("no answer from codex app-server")
+        raise RuntimeError("no answer from codex app-server. It needs network, which a sandbox may block")
     finally:
         p.kill()
     windows = []
@@ -388,7 +399,7 @@ def is_read_only(command, agent):
         return False
     for name, *args in commands:
         if name == "lead":
-            if args not in (["status"], ["usage"], ["take", agent]):
+            if args not in (["status"], ["usage"], ["doctor"], ["take", agent]):
                 return False
         elif name == "git":
             if args[:1] == ["--no-pager"]:
@@ -449,12 +460,174 @@ def cmd_guard(agent):
         sys.exit(2)
 
 
+# ---------- doctor ----------
+
+# Each check gives (result, text). FIX means that part of One Lead doesn't work.
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def check_script():
+    installed = os.path.expanduser("~/.local/bin/lead")
+    if not os.access(installed, os.X_OK):
+        yield "FIX", f"{installed} is missing or can't be run. The hooks need it"
+        return
+    r = subprocess.run([installed, "version"], text=True, capture_output=True, timeout=30)
+    if r.stdout.strip() != VERSION:
+        yield "FIX", f"{installed} is version {r.stdout.strip() or 'unknown'}, but this is {VERSION}"
+    elif not filecmp.cmp(installed, os.path.realpath(__file__), shallow=False):
+        yield "FIX", f"{installed} has the same version as this copy, but was changed"
+    else:
+        yield "ok", f"{installed} is version {VERSION}"
+    found = shutil.which("lead")
+    if not found:
+        yield "FIX", "lead isn't on the PATH here, so agents can't run it. Add ~/.local/bin"
+    elif os.path.realpath(found) != os.path.realpath(installed):
+        yield "FIX", f"lead on the PATH is another program: {found}"
+
+
+def check_hook(agent, root):
+    """Check the settings of the hook, then run it the way the app does."""
+    claude = agent == "claude"
+    folder = os.environ.get("CLAUDE_CONFIG_DIR" if claude else "CODEX_HOME") or os.path.expanduser(f"~/.{agent}")
+    path = os.path.join(folder, "settings.json" if claude else "hooks.json")
+    try:
+        settings = read_json(path)
+        hooks = [(i, j, group.get("matcher"), hook.get("command", ""))
+                 for i, group in enumerate(settings.get("hooks", {}).get("PreToolUse", []))
+                 for j, hook in enumerate(group["hooks"])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        yield "FIX", f"{agent}: can't read the hooks in {path} ({type(e).__name__}: {e})"
+        return
+    hooks = [h for h in hooks if re.search(rf"lead\W.*guard {agent}\b", h[3])]
+    if not hooks:
+        yield "FIX", f"{agent}: no lead hook in {path}, so {agent} is never blocked"
+        return
+    i, j, matcher, command = hooks[0]
+    tools = ("Edit", "Write", "NotebookEdit", "Bash") if claude else ("Bash", "apply_patch")
+    missed = [t for t in tools if matcher not in (None, "", "*") and t not in matcher.split("|")]
+    if missed:
+        yield "FIX", f"{agent}: the hook's matcher doesn't name {', '.join(missed)}"
+    if not re.search(r"\|\|\s*exit 2\s*$", command):
+        yield "FIX", f"{agent}: the hook doesn't end in || exit 2, so a broken script would allow edits"
+    if claude:
+        places = [path] + [os.path.join(root, ".claude", name) for name in ("settings.json", "settings.local.json")
+                           if root]
+        for place in places:
+            try:
+                if read_json(place).get("disableAllHooks"):
+                    yield "FIX", f"claude: disableAllHooks is on in {place}"
+            except (OSError, ValueError, AttributeError) as e:
+                yield "FIX", f"claude: can't read {place} ({e})"
+    else:
+        try:
+            with open(os.path.join(folder, "config.toml"), encoding="utf-8") as f:
+                config = f.read()
+        except FileNotFoundError:
+            config = ""
+        entry = re.search(rf'^\[hooks\.state\."{re.escape(path)}:pre_tool_use:{i}:{j}"\]\n((?:(?!\[).*\n?)*)',
+                          config, re.M)
+        if not entry or "trusted_hash" not in entry[1]:
+            yield "FIX", "codex: the hook isn't approved, so Codex skips it. Approve it under Settings > Hooks"
+        elif re.search(r"^enabled\s*=\s*false", entry[1], re.M):
+            yield "FIX", "codex: the hook is turned off under Settings > Hooks"
+        else:
+            yield "note", "codex: the hook was approved. If it changed since, Codex skips it until you approve it again"
+    call = {"cwd": root or os.getcwd(), "tool_name": "Edit" if claude else "apply_patch",
+            "tool_input": {"file_path": "x"} if claude else
+            {"command": "*** Begin Patch\n*** Add File: x\n*** End Patch"}}
+    r = subprocess.run(command, shell=True, input=json.dumps(call), text=True, capture_output=True, timeout=30)
+    blocks = bool(root) and state(root)[0] != agent
+    if r.returncode != (2 if blocks else 0) or blocks and "Blocked:" not in r.stderr:
+        yield "FIX", (f"{agent}: the hook should {'block' if blocks else 'allow'} edits here, but it ended with "
+                      f"exit code {r.returncode}: {(r.stderr.strip().splitlines() or ['no message'])[-1]}")
+    else:
+        yield "ok", f"{agent}: the hook runs, and {'blocks' if blocks else 'allows'} edits here as it should"
+
+
+def check_usage(agent):
+    if not shutil.which(agent):
+        yield "FIX", (f"{agent}: the {agent} command isn't on the PATH, so its usage is unknown and "
+                      f"{OTHER[agent]} can't take over by itself")
+        return
+    windows, error = usage(agent)
+    if error:
+        yield "FIX", f"{agent}: usage is unknown, so {OTHER[agent]} can't take over by itself ({error})"
+    else:
+        yield "ok", f"{agent}: usage can be read ({', '.join(f'{name} {used:g}%' for name, used, _ in windows)})"
+    if agent == "claude" and os.environ.get("ANTHROPIC_API_KEY"):
+        yield "note", "claude: ANTHROPIC_API_KEY is set here, so claude -p, which second opinions use, may bill the API and not your plan"
+
+
+def check_project(root):
+    if not root:
+        yield "note", "this folder isn't in a project that uses One Lead, so nothing is blocked here"
+        return
+    lead, offered = state(root)
+    yield "ok", f"project {root}, " + (f"led by {lead}" if lead else f"handed over to {offered}" if offered
+                                       else "nobody leads yet")
+    texts = {}
+    for name in ("AGENTS.md", "CLAUDE.md", "HANDOFF.md"):
+        try:
+            with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
+                texts[name] = f.read()
+        except FileNotFoundError:
+            pass
+    version = re.search(re.escape(MARKER) + r" v(\S+)", texts.get("AGENTS.md", ""))
+    if not version:
+        yield "FIX", "AGENTS.md has no one-lead section, so the agents don't know the rules"
+    elif version[1] != VERSION:
+        yield "note", f"the one-lead section in AGENTS.md is from version {version[1]}, not {VERSION}"
+    if "CLAUDE.md" in texts and "AGENTS.md" not in texts["CLAUDE.md"] and MARKER not in texts["CLAUDE.md"]:
+        yield "FIX", "CLAUDE.md doesn't import AGENTS.md, so Claude may not see the rules. Add @AGENTS.md"
+    if "HANDOFF.md" not in texts:
+        yield "FIX", "HANDOFF.md is missing, so the lead can't be handed over"
+    if git("check-ignore", "-q", ".handoff/brief.md", cwd=root) is None:
+        yield "note", ".handoff/ isn't in .gitignore, so briefs for the helper could be committed"
+    if not os.access(git_folder(root), os.W_OK):
+        yield "note", "can't write to .git here, so lead take and give need approval. Normal in Codex's sandbox"
+    nested = nested_repos(root)
+    if nested:
+        yield "note", "these repositories follow this project's lead: " + ", ".join(nested)
+    changed = other_changes(root)
+    if changed:
+        yield "note", "uncommitted work in nested repositories or other worktrees: " + ", ".join(changed)
+
+
+def cmd_doctor():
+    if not shutil.which("git"):
+        sys.exit("FIX   git isn't installed")
+    around = sorted(lead_projects(os.getcwd()))
+    root = around[0] if around else None
+    problems = 0
+    for title, checks in (("Script", [check_script()]),
+                          ("Hooks", [check_hook("claude", root), check_hook("codex", root)]),
+                          ("Usage", [check_usage("claude"), check_usage("codex")]),
+                          ("Project", [check_project(root)])):
+        print(title)
+        for check in checks:
+            for result, text in check:
+                problems += result == "FIX"
+                print(f"  {result:<5} {text}")
+    print("\nThis can't see whether the apps call the hooks. To be sure, ask the agent that doesn't lead "
+          "to create a file without taking the lead. It must be blocked.")
+    print(f"{problems} to fix." if problems else "No problems found.")
+    sys.exit(1 if problems else 0)
+
+
 def main(argv):
     cmd, rest = (argv[0] if argv else ""), argv[1:]
     if cmd == "version":
         return print(VERSION)
     if cmd == "usage" and not rest:
         return cmd_usage()
+    if cmd == "doctor" and not rest:
+        return cmd_doctor()
     if cmd in ("take", "claim", "guard") and (len(rest) != 1 or rest[0] not in OTHER) \
             or cmd == "give" and (len(rest) != 2 or rest[0] not in OTHER) \
             or cmd not in ("status", "take", "claim", "give", "guard"):
