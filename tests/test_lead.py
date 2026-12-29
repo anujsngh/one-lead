@@ -230,6 +230,67 @@ class LeadTest(unittest.TestCase):
             self.assertIn("Lead: claude", self.lead("status", cwd=cwd)[1])
             self.assertFalse(self.edits("codex", cwd=cwd))
 
+    def nested(self):
+        """A git-ignored repository inside the project, with a worktree outside it."""
+        inner, tree = os.path.join(self.root, "libs", "inner"), os.path.join(self.tmp, "inner-tree")
+        os.mkdir(os.path.join(self.root, "libs"))
+        self.write(".gitignore", ".handoff/\nlibs/\n")
+        self.git("commit", "-qam", "ignore")
+        self.make_repo(inner)
+        self.git("add", "-A", cwd=inner)
+        self.git("commit", "-qm", "init", cwd=inner)
+        self.git("worktree", "add", "-q", tree, "-b", "x", cwd=inner)
+        return inner, tree
+
+    def test_nested_repositories_belong_to_the_project_around_them(self):
+        self.ok("take", "claude")
+        for cwd in self.nested():
+            self.assertFalse(self.edits("codex", cwd=cwd), cwd)
+            self.assertFalse(self.allowed("codex", "Bash", cwd, command="echo x > f"), cwd)
+            self.assertFalse(self.allowed("codex", "Edit", self.tmp, file_path=f"{cwd}/new/f"), cwd)
+            self.assertTrue(self.edits("claude", cwd=cwd), cwd)
+            # It can't make itself the lead of just the nested repository either.
+            code, out = self.lead("take", "codex", cwd=cwd)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn(f"Project: {self.root}\nLead: claude", self.lead("status", cwd=cwd)[1])
+
+    def test_nested_repository_can_have_its_own_lead(self):
+        self.ok("take", "claude")
+        inner, tree = self.nested()
+        with open(os.path.join(inner, "AGENTS.md"), "w") as f:
+            f.write(template("AGENTS.section.md"))
+        self.assertEqual(self.lead("take", "codex", cwd=inner)[0], 0)
+        for cwd in (inner, tree):
+            self.assertTrue(self.edits("codex", cwd=cwd))
+            self.assertFalse(self.edits("claude", cwd=cwd))
+        self.assertFalse(self.edits("codex"))
+
+    def test_switches_list_uncommitted_work_elsewhere(self):
+        self.ok("take", "claude")
+        inner, tree = self.nested()
+        self.handoff()
+        self.assertNotIn("elsewhere", self.ok("give", "codex", "x"))
+        with open(os.path.join(tree, "new.py"), "w") as f:
+            f.write("x")
+        out = self.ok("take", "codex")
+        self.assertIn(f"wasn't checked for: {tree}\n", out)
+        self.assertIn("jobs that claude left running", out)
+        with open(os.path.join(inner, "new.py"), "w") as f:
+            f.write("x")
+        self.handoff()
+        self.assertIn(f"wasn't checked for: {', '.join(sorted((tree, inner)))}\n",
+                      self.ok("give", "claude", "x"))
+
+    def test_record_does_not_depend_on_the_time_zone(self):
+        self.env["TZ"] = "Asia/Kolkata"
+        self.ok("take", "claude")
+        self.handoff()
+        self.env["TZ"] = "America/New_York"  # an earlier local time than the takeover
+        self.ok("give", "codex", "x")
+        self.ok("take", "codex")
+        self.env["TZ"] = "Asia/Tokyo"
+        self.refused("give", "claude", "x", because="older")
+
     # switching
 
     def test_take_is_refused_while_the_lead_has_usage(self):
@@ -355,6 +416,14 @@ Last 24h · 33 requests · 1 session
         self.assertNotIn("100%", out)
         self.claude(30)
         self.assertIn("claude: Current session 30% used, resets 4:59pm\n", self.ok("usage"))
+
+    def test_missing_claude_login_is_explained(self):
+        costs = "Estimated cost: $0.0000"
+        for signed_in, because in (("false", "isn't signed in"), ("true", "sign-in expired")):
+            self.program("claude", f"""#!/bin/sh
+[ "$1" = auth ] && echo '{{"loggedIn": {signed_in}}}' || echo '{costs}'
+""")
+            self.assertIn(because, self.ok("usage"))
 
     def test_malformed_codex_usage_is_unknown(self):
         self.ok("take", "codex")

@@ -14,7 +14,7 @@ with a switch record, or with the one-lead section in AGENTS.md.
 """
 import datetime, fcntl, json, os, queue, re, subprocess, sys, threading
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 MARKER = "<!-- one-lead:begin"
 OTHER = {"claude": "codex", "codex": "claude"}
 RECORD = "one-lead-record"  # kept in Git's own folder, where git clean can't delete it
@@ -73,6 +73,53 @@ def opted_in(root):
         return False
 
 
+def lead_projects(folder):
+    """The opted-in projects that work in this folder counts for.
+
+    A nested repository, or a worktree of one, belongs to the project around it unless it
+    opted in itself.
+    """
+    found, seen, todo = set(), set(), [folder]
+    while todo:
+        folder = todo.pop()
+        root = project(folder)
+        if not root:
+            continue
+        if opted_in(root):
+            found.add(root)
+            continue
+        # A worktree can be somewhere else than its repository, so look around both.
+        for place in {root, git("rev-parse", "--show-toplevel", cwd=folder) or root} - seen:
+            seen.add(place)
+            todo.append(os.path.dirname(place))
+    return found
+
+
+def other_changes(root):
+    """Worktrees and nested repositories with uncommitted work, up to three folders deep."""
+    repos = [root]
+    for folder, dirs, files in os.walk(root):
+        if folder != root and ".git" in dirs + files and not opted_in(folder):
+            repos.append(folder)
+        deep = os.path.relpath(folder, root).count(os.sep) >= 2
+        dirs[:] = [] if deep else [d for d in dirs if d not in (".git", "node_modules")]
+    trees = set(repos)
+    for repo in repos:
+        for entry in (git("worktree", "list", "--porcelain", cwd=repo) or "").split("\n\n"):
+            lines = entry.split("\n")
+            if lines[0].startswith("worktree ") and "bare" not in lines:
+                trees.add(lines[0][len("worktree "):])
+    # A failed check gives None, which is listed too.
+    return sorted(t for t in trees - {root} if os.path.isdir(t) and git("status", "--porcelain", cwd=t) != "")
+
+
+def print_other_changes(root):
+    trees = other_changes(root)
+    if trees:
+        print("Uncommitted work elsewhere, which HANDOFF.md wasn't checked for: " + ", ".join(trees[:5])
+              + (f" and {len(trees) - 5} more" if trees[5:] else ""))
+
+
 # ---------- the record ----------
 
 def record_folder(root):
@@ -83,8 +130,13 @@ def read_log(root):
     try:
         with open(os.path.join(record_folder(root), "lead.log")) as f:
             return [l.rstrip("\n").split(" | ", 3) for l in f if l.count(" | ") >= 3]
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
+
+
+def time_of(row):
+    """Times are stored in UTC. Those without a zone are from version 0.1.0, in local time."""
+    return datetime.datetime.fromisoformat(row[0]).astimezone()
 
 
 def state(root):
@@ -98,7 +150,7 @@ def state(root):
 
 def write_log(root, agent, event, note):
     # Fractions of a second matter: HANDOFF.md must be newer than the takeover.
-    now = datetime.datetime.now().isoformat(" ", "microseconds")
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(" ", "microseconds")
     with open(os.path.join(record_folder(root), "lead.log"), "a") as f:
         f.write(f"{now} | {agent} | {event} | {' '.join(note.split())}\n")
 
@@ -125,7 +177,16 @@ def claude_usage():
             # Drop the bracket of "(resets 4:59pm)", but keep the one of "4:59pm (Asia/Kolkata)".
             windows[-1][2] = when[:-1] if when.endswith(")") and "(" not in when else when
     if not windows:
-        raise RuntimeError("no plan limits in the output of claude -p /usage")
+        r = subprocess.run(["claude", "auth", "status"], text=True, capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=30)
+        try:
+            signed_in = json.loads(r.stdout)["loggedIn"]
+        except (ValueError, KeyError, TypeError):
+            signed_in = None
+        if signed_in is False:
+            raise RuntimeError("claude isn't signed in, run claude auth login")
+        raise RuntimeError("claude -p /usage showed no plan limits. Either the sign-in expired (run claude "
+                           "auth login), or this runs in a sandbox without network")
     return windows
 
 
@@ -196,6 +257,8 @@ def out_of_usage(agent):
 
 def cmd_status(root):
     lead, offered = state(root)
+    if git("rev-parse", "--show-toplevel") != root:
+        print(f"Project: {root}")
     if lead:
         print(f"Lead: {lead}")
     elif offered:
@@ -203,7 +266,7 @@ def cmd_status(root):
     else:
         print("Lead: nobody yet.")
     for row in read_log(root)[-5:]:
-        print("  " + " | ".join([row[0][:19], *row[1:]]))
+        print("  " + " | ".join([time_of(row).strftime("%Y-%m-%d %H:%M:%S"), *row[1:]]))
 
 
 def cmd_usage():
@@ -237,6 +300,9 @@ def cmd_take(root, agent, by_user):
     print(f"{agent} is now the lead ({note}).\n"
           "Before you edit: read HANDOFF.md, then run git status, git log -10 and git diff HEAD.\n"
           "Files may have changed since you last worked here, so don't rely on your older chat.")
+    if lead or offered:
+        print(f"Check for jobs that {other} left running. The block can't stop them from changing files.")
+    print_other_changes(root)
 
 
 def names_current_commit(root, text):
@@ -270,7 +336,7 @@ def cmd_give(root, to, reason):
     if changed is None:
         sys.exit("Not handed over: git status failed, so HANDOFF.md can't be checked.")
     saved = os.path.getmtime(handoff)
-    started = datetime.datetime.fromisoformat(read_log(root)[-1][0]).timestamp()
+    started = time_of(read_log(root)[-1]).timestamp()
     paths = [c[3:] for c in changed.split("\0") if c and c[3:] != "HANDOFF.md"]
     deleted = [p for p in paths if not os.path.lexists(os.path.join(root, p))]
     if saved < started or any(os.lstat(os.path.join(root, p)).st_mtime > saved
@@ -294,6 +360,7 @@ def cmd_give(root, to, reason):
     write_log(root, me, "handed over", f"to {to}: {reason}")
     print(f"Handed over to {to}. Stop working now, and tell the user to open {to}."
           + (f"\nNote: couldn't check {to}'s usage ({why})." if out is None else ""))
+    print_other_changes(root)
 
 
 def split_commands(command):
@@ -359,8 +426,7 @@ def cmd_guard(agent):
     command = args.get("command", "") if call.get("tool_name") == "Bash" else None
     targets = edit_targets(args, cwd) if command is None else []
     # An edit counts for the project of each file too, wherever the session was opened.
-    roots = {project(existing_folder(path)) for path in [cwd, *targets]}
-    roots = sorted(root for root in roots if root and opted_in(root))
+    roots = sorted(set().union(*(lead_projects(existing_folder(path)) for path in [cwd, *targets])))
     if not roots or command is not None and is_read_only(command, agent):
         return
     if RECORD in "\n".join(targets if command is None else [command]):
@@ -398,6 +464,10 @@ def main(argv):
     root = project()
     if not root:
         sys.exit("Not inside a Git project.")
+    around = lead_projects(os.getcwd())
+    if len(around) > 1:
+        sys.exit("This folder belongs to several projects. Run this from one of them: " + ", ".join(sorted(around)))
+    root = next(iter(around), root)
     if cmd == "status":
         return cmd_status(root)
     folder = record_folder(root)

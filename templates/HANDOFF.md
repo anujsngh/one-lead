@@ -28,4 +28,4 @@ A result counts only for the exact files it was run on. If `git diff --stat <has
 - <question>, waiting on <user, a test or a run>
 
 ## Running outside this session
-- <job, process or open helper worktree, or "none">
+- <job, process, open helper worktree or changed nested repository, or "none">

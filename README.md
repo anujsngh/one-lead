@@ -61,6 +61,9 @@ Setup ends with a short test of the block in both apps. Don't skip it.
 ## Limits
 
 - **The block is a guardrail, not a security boundary.** It covers shell commands and file edits. An agent with other tools, such as MCP servers, could still change files.
+- **Not leading doesn't mean not seeing.** The other agent can still read every file its app can reach, including ignored ones such as `.env`. Don't rely on One Lead to keep private data from either agent.
+- **Running jobs survive a switch.** The block checks a command when it starts. A background job of the old lead can keep changing files, so check for those after a takeover.
+- **Nested repositories follow the project around them,** unless they have their own One Lead section. A switch lists uncommitted work in them and in other worktrees, up to three folders deep, but doesn't check that `HANDOFF.md` covers it.
 - **Open sessions inside the project.** File edits are checked wherever a session starts, but shell commands are checked only by the folder they run in.
 - **The handover check can't judge content.** It checks that `HANDOFF.md` is newer than the changed files and names the latest commit and any deleted files. It can't tell whether the text is right.
 - **Some context is always lost.** Hidden reasoning and open tool state don't transfer.

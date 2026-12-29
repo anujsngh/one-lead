@@ -31,6 +31,8 @@ Check the project:
 - Existing records of decisions, tasks or status. Link to them. Don't start a second copy.
 - Test, build and run commands, slow or costly jobs, and anything agents must not touch.
 - Other multi-agent, worktree or handoff tools, which may overlap with this one.
+- Git repositories inside the project, including ignored ones and submodules. They follow this project's lead. If one should have its own, set it up separately and add its `AGENTS.md` section (step 4.3) before `lead take`. Until then, `lead` commands run there act on the project around it.
+- Private data. Tell the user that the agent that doesn't lead can still read every file its app can reach.
 
 ## 2. Choose the parts
 
@@ -59,7 +61,7 @@ The hooks affect only projects that opted in, so other projects keep working as 
 ## 4. Set up the project
 
 1. Add `.handoff/` to `.gitignore`. It holds briefs for the helper. The record of who leads is in `.git/one-lead-record/`.
-2. Run `lead take claude` or `lead take codex`, whichever you are. **Do this before the next steps**, or the hook may block you. Codex's sandbox can't write to `.git`, so in Codex ask to run it outside the sandbox.
+2. Run `lead take claude` or `lead take codex`, whichever you are. **Do this before the next steps**, or the hook may block you. Codex's sandbox can't write to `.git`, so in Codex ask to run it outside the sandbox. `lead status` shows a `Project:` line if the command acts on another folder, such as a project around this one.
 3. Add `templates/AGENTS.section.md` to `AGENTS.md`. Create the file if needed. Keep the `one-lead:begin` and `one-lead:end` comments: the hook uses the first to see that the project opted in, and updates and removal rely on both.
 4. Make sure Claude reads `AGENTS.md`. If there is a `CLAUDE.md` that doesn't import it, add a line with `@AGENTS.md`. Rules that exist only in `CLAUDE.md` are invisible to Codex, so list them and ask the user which ones to share.
 5. Copy `templates/HANDOFF.md` to the project root and fill it in from what you know. If a `HANDOFF.md` already exists for another purpose, ask first. The name is fixed.

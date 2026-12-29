@@ -14,13 +14,17 @@ How Claude Code and Codex share this project. The short rules are in `AGENTS.md`
 
 Each works the other way round with `claude`. The record is `.git/one-lead-record/lead.log`. It belongs to this working copy, is never committed, and survives `git clean`.
 
+A Git repository inside this project counts as part of it, and so do its worktrees, unless it has its own `one-lead` section in `AGENTS.md`. `lead give` and `lead take` list uncommitted work in those and in other worktrees. `HANDOFF.md` isn't checked against it, so describe it there yourself.
+
+The agent that doesn't lead can still read every file its app can reach.
+
 Run `lead give` from the main folder, not from a helper worktree. The agent that doesn't lead can use `cat`, `head`, `tail`, `ls`, `pwd`, `wc`, `grep`, `rg` and `git status`, `log`, `diff` and `show`. Commands with variables, redirects to files or unusual options are blocked, so keep them simple. Open sessions inside the project: shell commands are checked only by the folder they run in.
 
 Codex's sandbox can't write to `.git` and has no network by default. So `lead take codex`, `lead give claude` and `lead usage` have to run outside it, which needs approval unless the pre-approvals are installed. Inside it, usage shows as unknown. If Codex's automatic review rejects `lead take codex`, that isn't a refusal by `lead`: the user can approve the command, or run it in their own terminal.
 
 ## Switching
 
-**Planned.** The lead finishes its step, runs the tests, commits tested work, updates `HANDOFF.md` with the hash of that commit and any deleted files, runs `lead give` and stops. `HANDOFF.md` can stay uncommitted, or get a commit of its own. The user opens the other agent in the same folder and sends the takeover prompt.
+**Planned.** The lead finishes its step, stops its background jobs or lists them in `HANDOFF.md`, runs the tests, commits tested work, updates `HANDOFF.md` with the hash of that commit and any deleted files, runs `lead give` and stops. `HANDOFF.md` can stay uncommitted, or get a commit of its own. The user opens the other agent in the same folder and sends the takeover prompt.
 
 **Sudden stop at a limit.** End the old session first, because it may still be running. Don't discard uncommitted changes: they are the half-finished work. `lead take` checks that the old lead is out of usage and records the switch. The new lead marks anything it can't explain as unknown.
 
@@ -33,7 +37,8 @@ Take over as the lead on this project. Another agent led it before you.
 First run: lead take <claude or codex, whichever you are>
 If it is refused, stop and tell me why. Don't edit anything yet.
 1. Read AGENTS.md and HANDOFF.md.
-2. Run git status, git log -10 and git diff HEAD, and list any open worktrees.
+2. Run git status, git log -10 and git diff HEAD, and list any open worktrees and
+   any jobs that are still running.
 3. Check whether the test results in HANDOFF.md are stale. Rerun the quick tests.
    Ask me before any slow or costly test.
 4. Tell me: the goal, what is done, what is half done, the decisions that still
